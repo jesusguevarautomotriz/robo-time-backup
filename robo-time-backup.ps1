@@ -55,6 +55,9 @@ $script:RunLogMode = $null
 $script:RunRobocopyExitCode = $null
 $script:RunLogComplete = $false
 $script:RunHasRobocopyErrors = $false
+$script:RobocopyAttemptNumber = 0
+$script:CurrentAttemptStartOffset = $null
+$script:CurrentAttemptEndOffset = $null
 $script:RunErrorsPath = $null
 $script:RunPromoted = $false
 $script:RunSuccessful = $false
@@ -103,7 +106,8 @@ function Initialize-RunLog {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)] [string]$SnapshotName,
-        [Parameter(Mandatory = $true)] [string]$Mode
+        [Parameter(Mandatory = $true)] [string]$Mode,
+        [Parameter(Mandatory = $true)] [string]$ActivePath
     )
 
     if (-not (Test-Path -LiteralPath $LogPath -PathType Container)) {
@@ -131,6 +135,13 @@ function Initialize-RunLog {
     $script:RunLogSnapshotName = $SnapshotName
     $script:RunLogStarted = Get-Date
     $script:RunLogMode = $Mode
+    $exclusionArguments = @(Get-ExclusionArgument -Path $ExcludeFrom)
+    $commandArguments = New-Object System.Collections.Generic.List[string]
+    $commandArguments.Add($Source)
+    $commandArguments.Add($ActivePath)
+    foreach ($flag in $FinalFlags) { $commandArguments.Add($flag) }
+    foreach ($exclusion in $exclusionArguments) { $commandArguments.Add($exclusion) }
+    $commandLine = 'robocopy.exe ' + (($commandArguments | ForEach-Object { ConvertTo-RobocopyArgument -Value $_ }) -join ' ')
     $header = @(
         '--- Script header ---'
         ('Script: robo-time-backup.ps1')
@@ -143,6 +154,8 @@ function Initialize-RunLog {
         ('Snapshot: {0}' -f $SnapshotName)
         ('Mode: {0}' -f $Mode)
         ('Robocopy flags: {0}' -f ($FinalFlags -join ' '))
+        ('Exclusion arguments: {0}' -f $(if ($exclusionArguments.Count -eq 0) { '(none)' } else { $exclusionArguments -join ' ' }))
+        ('Robocopy command: {0}' -f $commandLine)
         ''
     ) -join [Environment]::NewLine
 
@@ -154,6 +167,63 @@ function Initialize-RunLog {
         $script:RunLogPath = $null
         throw "Could not write log header '$candidate'. No files were copied."
     }
+}
+
+function Get-RunLogSectionLine {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory = $true)] [string]$Path,
+        [Parameter(Mandatory = $true)] [long]$StartOffset
+    )
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @() }
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    if ($StartOffset -lt 0 -or $StartOffset -gt $bytes.Length) { return @() }
+    $count = $bytes.Length - [int]$StartOffset
+    if ($count -le 0) { return @() }
+    $encoding = New-Object System.Text.UnicodeEncoding($false, $true)
+    return @($encoding.GetString($bytes, [int]$StartOffset, $count) -split "`r?`n")
+}
+
+function Get-CurrentRunLogSection {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param()
+
+    if ($null -eq $script:CurrentAttemptStartOffset -or [string]::IsNullOrWhiteSpace($script:RunLogPath)) { return @() }
+    return @(Get-RunLogSectionLine -Path $script:RunLogPath -StartOffset $script:CurrentAttemptStartOffset)
+}
+
+function Get-RobocopySummaryStartIndex {
+    [CmdletBinding()]
+    [OutputType([int])]
+    param([Parameter(Mandatory = $true)] [AllowEmptyCollection()] [AllowEmptyString()] [string[]]$Lines)
+
+    $separators = @(for ($index = 0; $index -lt $Lines.Count; $index++) {
+        if ($Lines[$index] -match '^\s*-{10,}\s*$') { $index }
+    })
+    if ($separators.Count -lt 2) { return -1 }
+
+    # Preferred layout: summary rows are between the final two separators.
+    $betweenStart = $separators[$separators.Count - 2] + 1
+    $betweenEnd = $separators[-1] - 1
+    if ($betweenEnd -ge $betweenStart) {
+        $digitLines = @($Lines[$betweenStart..$betweenEnd] | Where-Object { $_ -match '\d' })
+        $afterFinal = @($Lines[($separators[-1] + 1)..($Lines.Count - 1)] | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($digitLines.Count -ge 4 -and $afterFinal.Count -gt 0) { return $separators[$separators.Count - 2] }
+    }
+
+    # Robocopy's current output places the table after its last separator.
+    # Select the last separator whose following section has the required rows.
+    for ($separatorIndex = $separators.Count - 1; $separatorIndex -ge 0; $separatorIndex--) {
+        $start = $separators[$separatorIndex] + 1
+        $end = if ($separatorIndex + 1 -lt $separators.Count) { $separators[$separatorIndex + 1] - 1 } else { $Lines.Count - 1 }
+        if ($end -lt $start) { continue }
+        $digitLines = @($Lines[$start..$end] | Where-Object { $_ -match '\d' })
+        if ($digitLines.Count -ge 4) { return $separators[$separatorIndex] }
+    }
+    return -1
 }
 
 function Get-RobocopyFlagSet {
@@ -173,19 +243,24 @@ function Get-RobocopyFlagSet {
 function Test-RobocopyLogComplete {
     [CmdletBinding()]
     [OutputType([bool])]
-    param([Parameter(Mandatory = $true)] [string]$Path)
+    param(
+        [Parameter(Mandatory = $true)] [string]$Path,
+        [Parameter(Mandatory = $true)] [long]$StartOffset
+    )
 
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
-    $content = Get-Content -LiteralPath $Path -Raw -ErrorAction SilentlyContinue
-    return (-not [string]::IsNullOrEmpty($content)) -and ($content -match '(?im)ROBOCOPY') -and ($content -match '(?m)^\s*-{10,}\s*$')
+    $lines = @(Get-RunLogSectionLine -Path $Path -StartOffset $StartOffset)
+    return (Get-RobocopySummaryStartIndex -Lines $lines) -ge 0
 }
 
 function Save-RobocopyErrorReport {
     [CmdletBinding()]
     [OutputType([bool])]
-    param([Parameter(Mandatory = $true)] [string]$LogFile)
+    param(
+        [Parameter(Mandatory = $true)] [string]$LogFile,
+        [Parameter(Mandatory = $true)] [long]$StartOffset
+    )
 
-    $lines = @(Get-Content -LiteralPath $LogFile)
+    $lines = @(Get-RunLogSectionLine -Path $LogFile -StartOffset $StartOffset)
     $errorMatches = New-Object System.Collections.Generic.List[string]
     for ($index = 0; $index -lt $lines.Count; $index++) {
         if ($lines[$index] -match '^\s*ERROR\s+\d+\s+\(0x[0-9A-Fa-f]+\)') {
@@ -197,8 +272,23 @@ function Save-RobocopyErrorReport {
 
     $errorBaseName = [System.IO.Path]::GetFileNameWithoutExtension($LogFile) -replace '\.dryrun$',''
     $errorsPath = [System.IO.Path]::Combine((Split-Path -Parent $LogFile), ($errorBaseName + '.errors.log'))
-    Write-UnicodeLogText -Path $errorsPath -Text (($errorMatches -join [Environment]::NewLine) + [Environment]::NewLine)
-    $script:RunErrorsPath = $errorsPath
+    $tempPath = Join-Path (Split-Path -Parent $errorsPath) ('.{0}.{1}.tmp' -f ([System.IO.Path]::GetFileName($errorsPath)), [guid]::NewGuid().ToString('N'))
+    try {
+        $errorText = ($errorMatches -join [Environment]::NewLine) + [Environment]::NewLine
+        $unicodeEncoding = New-Object System.Text.UnicodeEncoding($false, $true)
+        [System.IO.File]::WriteAllText($tempPath, $errorText, $unicodeEncoding)
+        if (Test-Path -LiteralPath $errorsPath -PathType Leaf) {
+            [System.IO.File]::Replace($tempPath, $errorsPath, $null)
+        }
+        else {
+            [System.IO.File]::Move($tempPath, $errorsPath)
+        }
+        $script:RunErrorsPath = $errorsPath
+    }
+    catch {
+        Write-Warning ("Could not write Robocopy error report '{0}': {1}" -f $errorsPath, $_.Exception.Message)
+        if (Test-Path -LiteralPath $tempPath) { Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue }
+    }
     return $true
 }
 
@@ -207,12 +297,11 @@ function Write-RobocopySummaryToConsole {
     param()
 
     if ($DryRun -or -not $script:RunLogComplete) { return }
-    $lines = @(Get-Content -LiteralPath $script:RunLogPath)
-    $start = -1
-    for ($index = 0; $index -lt $lines.Count; $index++) {
-        if ($lines[$index] -match '^\s*-+\s*$') { $start = $index }
+    $lines = @(Get-CurrentRunLogSection)
+    $start = Get-RobocopySummaryStartIndex -Lines $lines
+    if ($start -ge 0) {
+        Write-Output (($lines[$start..($lines.Count - 1)] -join [Environment]::NewLine))
     }
-    if ($start -ge 0) { Write-Output (($lines[$start..($lines.Count - 1)] -join [Environment]::NewLine)) }
 }
 
 function Get-RobocopyExitBitDescription {
@@ -234,10 +323,11 @@ function Complete-RunLog {
     [CmdletBinding()]
     param()
 
-    if ([string]::IsNullOrWhiteSpace($script:RunLogPath)) { return }
+    if ($WhatIfPreference -or [string]::IsNullOrWhiteSpace($script:RunLogPath)) { return }
     $end = Get-Date
     $failed = -not $script:RunSuccessful -or $script:RunHasRobocopyErrors -or ($null -ne $script:RunRobocopyExitCode -and (($script:RunRobocopyExitCode -band 8) -or ($script:RunRobocopyExitCode -band 16)))
-    $verdict = if ($failed) { 'FAILED' } elseif ($null -ne $script:RunRobocopyExitCode -and $script:RunRobocopyExitCode -ne 0) { 'SUCCESS WITH WARNINGS' } else { 'SUCCESS' }
+    $hasWarnings = $null -ne $script:RunRobocopyExitCode -and (($script:RunRobocopyExitCode -band 2) -or ($script:RunRobocopyExitCode -band 4))
+    $verdict = if ($failed) { 'FAILED' } elseif ($hasWarnings) { 'SUCCESS WITH WARNINGS' } else { 'SUCCESS' }
     $exitText = if ($null -eq $script:RunRobocopyExitCode) { 'NOT AVAILABLE' } else { [string]$script:RunRobocopyExitCode }
     $bits = if ($null -eq $script:RunRobocopyExitCode) { 'NOT AVAILABLE' } else { Get-RobocopyExitBitDescription -ExitCode $script:RunRobocopyExitCode }
     $actions = if ($script:RunRetentionActions.Count -eq 0) { 'none' } else { $script:RunRetentionActions -join '; ' }
@@ -1018,6 +1108,16 @@ function Invoke-RobocopySync {
         [string]$ActivePath
     )
 
+    $script:RobocopyAttemptNumber++
+    $script:RunRobocopyExitCode = $null
+    $script:RunHasRobocopyErrors = $false
+    $script:RunLogComplete = $false
+    $errorBaseName = [System.IO.Path]::GetFileNameWithoutExtension($script:RunLogPath) -replace '\.dryrun$',''
+    $script:RunErrorsPath = [System.IO.Path]::Combine((Split-Path -Parent $script:RunLogPath), ($errorBaseName + '.errors.log'))
+    if (Test-Path -LiteralPath $script:RunErrorsPath -PathType Leaf) {
+        Remove-SafeFile -Path $script:RunErrorsPath
+    }
+
     $arguments = New-Object System.Collections.Generic.List[string]
     $arguments.Add($Source)
     $arguments.Add($ActivePath)
@@ -1027,6 +1127,8 @@ function Invoke-RobocopySync {
         $arguments.Add($exclusion)
     }
     $commandLine = 'robocopy.exe ' + (($arguments | ForEach-Object { ConvertTo-RobocopyArgument -Value $_ }) -join ' ')
+    $script:CurrentAttemptStartOffset = (Get-Item -LiteralPath $script:RunLogPath -Force).Length
+    Write-UnicodeLogText -Path $script:RunLogPath -Text (('{0}{1}' -f ('--- Robocopy attempt {0} ---' -f $script:RobocopyAttemptNumber), [Environment]::NewLine)) -Append
     if (-not $DryRun) { Write-Preview $commandLine }
     if (-not $PSCmdlet.ShouldProcess("$Source -> $ActivePath", 'Run Robocopy')) {
         $script:WhatIfSkipped = $true
@@ -1047,12 +1149,13 @@ function Invoke-RobocopySync {
         if ($null -ne $stdoutCapture) { Remove-Item -LiteralPath $stdoutCapture -Force -ErrorAction SilentlyContinue }
         if ($null -ne $stderrCapture) { Remove-Item -LiteralPath $stderrCapture -Force -ErrorAction SilentlyContinue }
     }
-    if (-not (Test-RobocopyLogComplete -Path $script:RunLogPath)) {
+    $script:CurrentAttemptEndOffset = (Get-Item -LiteralPath $script:RunLogPath -Force).Length
+    if (-not (Test-RobocopyLogComplete -Path $script:RunLogPath -StartOffset $script:CurrentAttemptStartOffset)) {
         $script:RunLogComplete = $false
         throw "Robocopy log '$script:RunLogPath' is missing or incomplete. The snapshot will not be promoted."
     }
     $script:RunLogComplete = $true
-    $script:RunHasRobocopyErrors = Save-RobocopyErrorReport -LogFile $script:RunLogPath
+    $script:RunHasRobocopyErrors = Save-RobocopyErrorReport -LogFile $script:RunLogPath -StartOffset $script:CurrentAttemptStartOffset
     if (-not $DryRun) { Write-Status ("Robocopy exit code: {0}." -f $script:RunRobocopyExitCode) }
     return $script:RunRobocopyExitCode
 }
@@ -1219,14 +1322,17 @@ function Start-Backup {
     $script:ExclusionRules = @(Get-ExclusionRule -Path $ExcludeFrom)
 
     Initialize-Destination
-    Test-DestinationFileSystem
-    if (-not (Test-Path -LiteralPath $LogPath -PathType Container)) {
-        try { New-Item -ItemType Directory -Path $LogPath -Force -ErrorAction Stop | Out-Null }
-        catch { throw "Could not create log directory '$LogPath'. No files were copied." }
+    if (Test-Path -LiteralPath $script:DestinationRoot -PathType Container) { Test-DestinationFileSystem }
+
+    # WhatIf is a preview only: it must not create or remove any filesystem object.
+    if ($WhatIfPreference) {
+        Write-Preview ("Backup preview: '{0}' -> '{1}'" -f $Source, $script:DestinationRoot)
+        Write-Preview ("Would initialize log, acquire backup.lock, prepare a snapshot, run Robocopy, promote latest, and prune retention.")
+        return
     }
+
     Enter-BackupLock
     try {
-        Invoke-LatestRepair
         $inProgress = @(Get-InProgressDirectory)
         if ($inProgress.Count -gt 1) {
             Write-Warning 'Multiple .inprogress directories found; reusing the newest one.'
@@ -1243,16 +1349,21 @@ function Start-Backup {
                 $candidateTime = $candidateTime.AddSeconds(1)
             } while (Test-Path -LiteralPath (Join-Path $script:DestinationRoot $name))
             $activeDirectory = New-Object System.IO.DirectoryInfo( (Join-Path $script:DestinationRoot $name) )
-            New-SafeDirectory -Path $activeDirectory.FullName
         }
 
         $snapshotName = $activeDirectory.Name -replace '\.inprogress$',''
         $mode = if ($DryRun) { 'dry run' } elseif ($inProgress.Count -gt 0) { 'resume' } else { 'backup' }
-        Initialize-RunLog -SnapshotName $snapshotName -Mode $mode
+        Initialize-RunLog -SnapshotName $snapshotName -Mode $mode -ActivePath $activeDirectory.FullName
+
+        # All mutation of the snapshot (including interrupted-promotion repair) follows the log header.
+        Invoke-LatestRepair
+        New-SafeDirectory -Path $activeDirectory.FullName
+        if ($inProgress.Count -gt 0) {
+            Invoke-ResumeScrub -ActivePath $activeDirectory.FullName
+        }
 
         $latestPath = Get-LatestSnapshotTarget
         Invoke-HardLinkScaffolding -ActivePath $activeDirectory.FullName -LatestPath $latestPath
-        Invoke-ResumeScrub -ActivePath $activeDirectory.FullName
 
         $retry = $true
         while ($retry) {
@@ -1261,7 +1372,8 @@ function Start-Backup {
             if ($exitCode -ge 8 -or $script:RunHasRobocopyErrors) {
                 Write-RobocopySummaryToConsole
                 $diskFull = $false
-                $diskFull = (Get-Content -LiteralPath $script:RunLogPath -Raw) -match '(?i)(error\s*112|not enough space|disk full)'
+                $attemptText = (Get-CurrentRunLogSection) -join [Environment]::NewLine
+                $diskFull = $attemptText -match '(?i)(error\s*112|not enough space|disk full)'
                 if ($diskFull -and -not $NoAutoExpire -and (Remove-OldestSnapshot)) {
                     $retry = $true
                     continue
