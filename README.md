@@ -13,8 +13,9 @@ no special restore application is required.
 
 - Windows PowerShell 5.1 or PowerShell 7+.
 - The built-in `robocopy.exe` command.
-- An NTFS or ReFS destination volume. NTFS is recommended and is required for
-  the hard-link behavior used by incremental snapshots.
+- An NTFS destination volume. NTFS hard links are required for incremental
+  snapshots; ReFS is intentionally rejected until its hard-link behavior is
+  tested across supported Windows versions.
 - Read access to the source and write access to the destination.
 
 No PowerShell modules, .NET packages, WSL, Cygwin, rsync, or other external
@@ -54,7 +55,7 @@ aliases are not supported.
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `-Source` | `string` | Required | Source directory, such as `C:\Users\Alice` or `\\SourcePC\Share`. |
-| `-Destination` | `string` | Required | Snapshot root on an NTFS or ReFS volume. |
+| `-Destination` | `string` | Required | Snapshot root on an NTFS volume. |
 | `-ExcludeFrom` | `string` | None | Path to an exclusion file. Entries become Robocopy `/XF` or `/XD` arguments. |
 | `-Strategy` | `string` | `1:1 30:7 365:30` | Retention rules in `ageDays:intervalDays` form. |
 | `-NoAutoExpire` | switch | Off | Do not delete an old snapshot when Robocopy reports that the disk is full. |
@@ -63,9 +64,10 @@ aliases are not supported.
 | `-Initialize` | switch | Off | Create the destination and `backup.marker` on the first run. |
 | `-LogPath` | `string` | `<Destination>\logs` | Directory for Robocopy log files. |
 
-`-WhatIf` is also provided by PowerShell's standard `SupportsShouldProcess`
-behavior. Use `-DryRun` when you want the complete backup simulation, including
-Robocopy's `/L` list-only mode.
+`-WhatIf` is provided by PowerShell's standard `SupportsShouldProcess` behavior
+and never starts Robocopy or promotes a snapshot. Use `-DryRun` when you want
+Robocopy's `/L` list-only simulation together with previews of hard links,
+directories, promotion, and pruning.
 
 ## First backup
 
@@ -101,6 +103,10 @@ from ordinary directory existence checks.
 - Interrupted `.inprogress` directories are resumed instead of discarded.
 - Resumed files are scrubbed when they are missing from the source or have a
   different size or timestamp.
+- Files and directories listed in `-ExcludeFrom` are excluded from scaffolding,
+  resume scrubbing, and the Robocopy transfer.
+- Source junctions, symlinks, and other reparse points are skipped.
+- Source and destination trees may not overlap in either direction.
 - A PID lock prevents overlapping backup runs.
 - Stale locks are removed when the recorded process no longer exists.
 - Robocopy exit codes `0` through `7` are successful; `8` and higher fail the
@@ -221,6 +227,10 @@ Robocopy flags used by the snapshot engine are:
 | `/L` | List files only; used automatically by `-DryRun`. |
 | `/Z` | Copy files in restartable mode. |
 
+The script rejects `/MOV`, `/MOVE`, `/PURGE`, and `/MIR` because they can move
+or delete source/destination data. Paths containing spaces in exclusion files
+are quoted once when the Robocopy command is built.
+
 The script adds `/XC`, `/XN`, and `/XO` because unchanged files have already
 been safely hard-linked into the active snapshot. Changed files are left absent
 so Robocopy copies them as new files rather than writing through a link.
@@ -335,8 +345,8 @@ present before invoking the script.
 
 ## Limitations
 
-- The destination volume must be NTFS or ReFS; FAT/exFAT destinations are not
-  supported for hard-link snapshots.
+- The destination volume must be NTFS; ReFS, FAT, and exFAT destinations are
+  not supported for hard-link snapshots.
 - The destination must be accessible from the computer running the script.
 - The script does not provide encryption, compression, deduplication across
   different source trees, or cloud upload.
