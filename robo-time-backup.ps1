@@ -518,7 +518,7 @@ function Get-ExclusionArgument {
     return $arguments.ToArray()
 }
 
-function Get-ExclusionRules {
+function Get-ExclusionRule {
     [CmdletBinding()]
     [OutputType([object[]])]
     param([string]$Path)
@@ -569,7 +569,7 @@ function Test-ExcludedRelativePath {
     return $false
 }
 
-function Get-SafeSourceEntries {
+function Get-SafeSourceEntry {
     [CmdletBinding()]
     param([Parameter(Mandatory = $true)] [System.IO.DirectoryInfo]$Root)
 
@@ -595,7 +595,7 @@ function Get-SafeSourceEntries {
     [pscustomobject]@{ Files = $files.ToArray(); Directories = $directories.ToArray() }
 }
 
-function Get-SafeFiles {
+function Get-SafeFile {
     [CmdletBinding()]
     param([Parameter(Mandatory = $true)] [System.IO.DirectoryInfo]$Root)
 
@@ -614,7 +614,7 @@ function Get-SafeFiles {
     return $files.ToArray()
 }
 
-function Get-SafeDirectories {
+function Get-SafeDirectory {
     [CmdletBinding()]
     param([Parameter(Mandatory = $true)] [System.IO.DirectoryInfo]$Root)
 
@@ -648,7 +648,7 @@ function Invoke-HardLinkScaffolding {
 
     Initialize-HardLinkApi
     $sourceRoot = New-Object System.IO.DirectoryInfo($Source)
-    $entries = Get-SafeSourceEntries -Root $sourceRoot
+    $entries = Get-SafeSourceEntry -Root $sourceRoot
     foreach ($sourceFile in $entries.Files) {
         $relative = Get-RelativePath -Path $sourceFile.FullName -Root $sourceRoot.FullName
         $latestFilePath = Join-Path $LatestPath $relative
@@ -704,7 +704,7 @@ function Invoke-ResumeScrub {
 
     $sourceRoot = New-Object System.IO.DirectoryInfo($Source)
     $activeRoot = New-Object System.IO.DirectoryInfo($ActivePath)
-    foreach ($activeFile in (Get-SafeFiles -Root $activeRoot)) {
+    foreach ($activeFile in (Get-SafeFile -Root $activeRoot)) {
         $relative = Get-RelativePath -Path $activeFile.FullName -Root $activeRoot.FullName
         if (Test-ExcludedRelativePath -RelativePath $relative -Kind File) {
             Remove-SafeFile -Path $activeFile.FullName
@@ -721,7 +721,7 @@ function Invoke-ResumeScrub {
             Remove-SafeFile -Path $activeFile.FullName
         }
     }
-    foreach ($activeDirectory in (Get-SafeDirectories -Root $activeRoot) | Sort-Object { $_.FullName.Length } -Descending) {
+    foreach ($activeDirectory in (Get-SafeDirectory -Root $activeRoot) | Sort-Object { $_.FullName.Length } -Descending) {
         $relativeDirectory = Get-RelativePath -Path $activeDirectory.FullName -Root $activeRoot.FullName
         if (Test-ExcludedRelativePath -RelativePath $relativeDirectory -Kind Directory) {
             Remove-SafeDirectory -Path $activeDirectory.FullName
@@ -786,7 +786,7 @@ function Invoke-RobocopySync {
     return $process.ExitCode
 }
 
-function Test-RobocopyFlags {
+function Test-RobocopyFlag {
     [CmdletBinding()]
     param()
 
@@ -892,8 +892,8 @@ function Start-Backup {
     if (Test-PathsOverlap -First $sourcePath -Second $script:DestinationRoot) {
         throw "Source '$sourcePath' and destination '$script:DestinationRoot' overlap. Choose separate directory trees."
     }
-    Test-RobocopyFlags
-    $script:ExclusionRules = @(Get-ExclusionRules -Path $ExcludeFrom)
+    Test-RobocopyFlag
+    $script:ExclusionRules = @(Get-ExclusionRule -Path $ExcludeFrom)
 
     Initialize-Destination
     Test-DestinationFileSystem
