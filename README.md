@@ -60,7 +60,7 @@ aliases are not supported.
 | `-Strategy` | `string` | `1:1 30:7 365:30` | Retention rules in `ageDays:intervalDays` form. |
 | `-NoAutoExpire` | switch | Off | Do not delete an old snapshot when Robocopy reports that the disk is full. |
 | `-RobocopyFlags` | `string[]` | `/R:3 /W:5 /MT:8` | Additional Robocopy flags. |
-| `-DryRun` | switch | Off | Run Robocopy with `/L` and preview hard links, directories, promotion, and pruning without changing the destination. |
+| `-DryRun` | switch | Off | Run Robocopy with `/L`, record the complete file list, and do not copy or promote snapshots. A dry-run log is still written. |
 | `-Initialize` | switch | Off | Create the destination and `backup.marker` on the first run. |
 | `-LogPath` | `string` | `<Destination>\logs` | Directory for Robocopy log files. |
 
@@ -113,7 +113,40 @@ from ordinary directory existence checks.
   backup and preserve the `.inprogress` directory.
 - Optional low-space recovery removes the oldest eligible snapshot and retries.
 - Retention pruning removes snapshots according to `-Strategy`.
-- Robocopy logs are written to the configured log directory.
+- Every run has a mandatory Unicode Robocopy log with a script header and footer.
+
+## Logging
+
+Logging is part of the backup transaction. The default log directory is
+`<Destination>\logs` (or the directory supplied with `-LogPath`). The directory
+is created during pre-flight, and a unique log is reserved and header-verified
+before scaffolding or copying starts. If either operation fails, the run aborts
+without copying source files.
+
+Logs are named after the snapshot: `<yyyy-MM-dd-HHmmss>.log`. Dry runs use
+`<yyyy-MM-dd-HHmmss>.dryrun.log`; if a name already exists, the process ID is
+appended. The header records the script version, ISO 8601 start time, host,
+user, source, destination, snapshot, mode, and final Robocopy flags.
+
+Robocopy output is appended with Unicode `/UNILOG+`, and `/NP` is always forced.
+Real runs also force `/NFL /NDL`, keeping the log focused on the header, errors,
+and summary. Dry runs force `/L` but retain the individual file list. User flags
+that could suppress or redirect logging (`/LOG`, `/UNILOG`, `/TEE`, `/NJH`,
+`/NJS`, `/NFL`, `/NDL`, `/NP`, or `/L`, including `+` variants) are rejected.
+
+After Robocopy exits, the script verifies that the log contains Robocopy output
+and a summary separator. Inline lines matching the Robocopy `ERROR <number>
+(0x...)` form, together with their following path line, are written to a
+`<snapshot>.errors.log` sidecar. Such errors, or exit-code bits 8 or 16, prevent
+promotion. Real runs print the raw summary block to the console; dry runs print
+only the verdict and log path. The footer records end time, duration, decoded
+exit bits, promotion status, retention actions, and `SUCCESS`, `SUCCESS WITH
+WARNINGS`, or `FAILED`.
+
+Logs are pruned with the same retention strategy as snapshots, only after a
+successful run. The latest snapshot's log and logs belonging to `.inprogress`
+snapshots are retained. Error sidecars are never deleted before they are 90
+days old, and log-pruning failures are warnings rather than backup failures.
 
 ## Snapshot layout
 
@@ -224,11 +257,16 @@ Robocopy flags used by the snapshot engine are:
 | `/R:n` | Retry failed copies `n` times. |
 | `/W:n` | Wait `n` seconds between retries. |
 | `/MT:n` | Use `n` concurrent copy threads. |
+| `/UNILOG+:path` | Append Unicode Robocopy output to the mandatory run log. |
+| `/NP` | Omit per-file percentage progress from the log. |
+| `/NFL` | Omit file names from real-run logs. |
+| `/NDL` | Omit directory names from real-run logs. |
 | `/L` | List files only; used automatically by `-DryRun`. |
 | `/Z` | Copy files in restartable mode. |
 
 The script rejects `/MOV`, `/MOVE`, `/PURGE`, and `/MIR` because they can move
-or delete source/destination data. Paths containing spaces in exclusion files
+or delete source/destination data. It also rejects user logging/suppression
+flags because the script owns the log. Paths containing spaces in exclusion files
 are quoted once when the Robocopy command is built. A trailing backslash in a
 quoted Windows argument must be doubled before the closing quote: for example,
 `C:\data\` is emitted as `"C:\data\\"`. This is required by the Windows
