@@ -229,7 +229,13 @@ Robocopy flags used by the snapshot engine are:
 
 The script rejects `/MOV`, `/MOVE`, `/PURGE`, and `/MIR` because they can move
 or delete source/destination data. Paths containing spaces in exclusion files
-are quoted once when the Robocopy command is built.
+are quoted once when the Robocopy command is built. A trailing backslash in a
+quoted Windows argument must be doubled before the closing quote: for example,
+`C:\data\` is emitted as `"C:\data\\"`. This is required by the Windows
+command-line parser; otherwise the final backslash escapes the quote and
+Robocopy receives a malformed path. The script follows this standard Robocopy
+invocation behavior, so source, destination, exclusion, and log paths may
+normally be supplied with a trailing backslash.
 
 The script adds `/XC`, `/XN`, and `/XO` because unchanged files have already
 been safely hard-linked into the active snapshot. Changed files are left absent
@@ -290,7 +296,9 @@ run:
 3. Deletes files whose size or UTC timestamp does not match the source. This
    catches Robocopy's incomplete transfer files.
 4. Adds safe hard links for unchanged files that are still missing.
-5. Runs Robocopy for the remaining files.
+5. Repeats the scrub after scaffolding, protecting against a source content
+   change observed between setup and the Robocopy invocation.
+6. Runs Robocopy for the remaining files.
 
 This allows a large backup interrupted during a network or USB transfer to
 continue without retransferring already completed files.
@@ -302,8 +310,27 @@ starting the next snapshot.
 ## Locking
 
 Only one run may operate on a destination at a time. An active run creates
-`backup.lock` containing its process ID. A second run stops if that process is
-still running. If the process is gone, the stale lock is removed automatically.
+`backup.lock` containing the process ID and its UTC start time. A second run
+stops only when both values still identify the same process instance. The lock
+file is also held open with exclusive sharing for the duration of the run, and
+stale or legacy/unverifiable locks are removed automatically.
+
+## Paths and file metadata
+
+Drive roots are preserved as roots (`D:\`, not `D:`), including when a caller
+provides a trailing separator. The scaffolding traversal uses Windows extended
+paths (`\\?\`) so long source and snapshot paths are handled by the .NET
+enumeration and hard-link operations. Robocopy itself receives the normal paths
+and remains responsible for its own path support.
+
+Before creating a hard link, the script compares size, full UTC timestamp, file
+attributes, and the file ACL SDDL. If any value cannot be proven equal, it
+leaves the file absent and Robocopy copies a fresh file. This avoids sharing
+pre-existing attribute or permission differences with an older snapshot. As
+with any filesystem snapshot made while the source is changing, a metadata
+change made after the comparison can only be observed on a later run; NTFS
+hard links intentionally share the file record and cannot provide copy-on-write
+isolation for a concurrent attribute or ACL change.
 
 ## Restore files
 

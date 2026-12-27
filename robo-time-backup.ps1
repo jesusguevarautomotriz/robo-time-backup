@@ -43,6 +43,8 @@ $script:InProgressPattern = '^\d{4}-\d{2}-\d{2}-\d{6}\.inprogress$'
 $script:DestinationRoot = $null
 $script:DryRunEnabled = $DryRun.IsPresent
 $script:LockPath = $null
+$script:LockStream = $null
+$script:LockWriter = $null
 $script:ExclusionRules = @()
 $script:WhatIfSkipped = $false
 $null = @($Source, $Destination, $ExcludeFrom, $Strategy, $NoAutoExpire, $RobocopyFlags, $Initialize, $LogPath)
@@ -67,6 +69,17 @@ function Write-Preview {
     Write-Information -InformationAction Continue -MessageData ("COMMAND: {0}" -f $Command)
 }
 
+function ConvertTo-NormalizedFullPath {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory = $true)] [string]$Path)
+
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    $root = [System.IO.Path]::GetPathRoot($fullPath)
+    if ($fullPath.Length -gt $root.Length) { return $fullPath.TrimEnd('\') }
+    return $root
+}
+
 function Test-PathWithinRoot {
     [CmdletBinding()]
     [OutputType([bool])]
@@ -78,8 +91,8 @@ function Test-PathWithinRoot {
         [string]$Root
     )
 
-    $resolvedPath = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
-    $resolvedRoot = [System.IO.Path]::GetFullPath($Root).TrimEnd('\')
+    $resolvedPath = ConvertTo-NormalizedFullPath -Path $Path
+    $resolvedRoot = ConvertTo-NormalizedFullPath -Path $Root
     return ($resolvedPath -eq $resolvedRoot) -or $resolvedPath.StartsWith($resolvedRoot + '\', [System.StringComparison]::OrdinalIgnoreCase)
 }
 
@@ -120,8 +133,8 @@ function Get-RelativePath {
         [string]$Root
     )
 
-    $fullPath = [System.IO.Path]::GetFullPath($Path)
-    $fullRoot = [System.IO.Path]::GetFullPath($Root).TrimEnd('\') + '\'
+    $fullPath = ConvertTo-NormalizedFullPath -Path $Path
+    $fullRoot = (ConvertTo-NormalizedFullPath -Path $Root).TrimEnd('\') + '\'
     if (-not $fullPath.StartsWith($fullRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
         throw "Path '$Path' is outside root '$Root'."
     }
@@ -224,6 +237,43 @@ function Get-HardLinkCount {
     }
 }
 
+function Get-FileSecurityDescriptor {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory = $true)] [string]$Path)
+
+    foreach ($candidate in @($Path, (ConvertTo-ExtendedPath -Path $Path) | Select-Object -Unique)) {
+        try { return [string]((Get-Acl -LiteralPath $candidate).Sddl) }
+        catch { continue }
+    }
+    return [string]$null
+}
+
+function Test-EquivalentSnapshotFile {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory = $true)] [System.IO.FileInfo]$SourceFile,
+        [Parameter(Mandatory = $true)] [string]$LatestPath
+    )
+
+    try {
+        $latestFile = Get-Item -LiteralPath (ConvertTo-ExtendedPath -Path $LatestPath) -Force
+        if ($latestFile.Length -ne $SourceFile.Length -or
+            $latestFile.LastWriteTimeUtc.Ticks -ne $SourceFile.LastWriteTimeUtc.Ticks -or
+            $latestFile.Attributes -ne $SourceFile.Attributes) { return $false }
+
+        $sourceAcl = Get-FileSecurityDescriptor -Path $SourceFile.FullName
+        $latestAcl = Get-FileSecurityDescriptor -Path $LatestPath
+        if ($null -eq $sourceAcl -or $null -eq $latestAcl) { return $false }
+        return $sourceAcl -eq $latestAcl
+    }
+    catch {
+        Write-Verbose ("Could not prove snapshot equivalence for '{0}': {1}" -f $LatestPath, $_.Exception.Message)
+        return $false
+    }
+}
+
 function New-SafeDirectory {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -309,7 +359,7 @@ function Get-LatestSnapshotTarget {
             Write-Warning "latest points outside the destination root; hard-link scaffolding is disabled."
             return $null
         }
-        if (-not (Test-Path -LiteralPath $targetPath -PathType Container)) {
+        if (-not (Test-Path -LiteralPath (ConvertTo-ExtendedPath -Path $targetPath) -PathType Container)) {
             return $null
         }
         return $targetPath
@@ -438,22 +488,27 @@ function Enter-BackupLock {
 
     $script:LockPath = Join-Path $script:DestinationRoot 'backup.lock'
     if (Test-Path -LiteralPath $script:LockPath -PathType Leaf) {
-        $text = (Get-Content -LiteralPath $script:LockPath -Raw).Trim()
+        $lockData = @{}
+        try {
+            foreach ($line in (Get-Content -LiteralPath $script:LockPath)) {
+                if ($line -match '^(PID|StartTimeUtc)=(.*)$') { $lockData[$matches[1]] = $matches[2] }
+            }
+        }
+        catch { throw 'Another backup process acquired the backup lock.' }
+
+        $process = $null
+        $lockIsCurrent = $false
         $pidValue = 0
-        if ([int]::TryParse($text, [ref]$pidValue)) {
+        $startTime = [datetime]::MinValue
+        if ($lockData.ContainsKey('PID') -and [int]::TryParse($lockData['PID'], [ref]$pidValue) -and
+            $lockData.ContainsKey('StartTimeUtc') -and [datetime]::TryParse($lockData['StartTimeUtc'], [ref]$startTime)) {
             $process = Get-Process -Id $pidValue -ErrorAction SilentlyContinue
-            if ($null -ne $process) {
-                throw "Backup lock is held by process $pidValue ($($process.ProcessName))."
-            }
-            else {
-                Write-Warning "Removing stale backup lock for process $pidValue."
-                Remove-SafeFile -Path $script:LockPath
-            }
+            if ($null -ne $process) { $lockIsCurrent = ($process.StartTime.ToUniversalTime().Ticks -eq $startTime.ToUniversalTime().Ticks) }
         }
-        else {
-            Write-Warning 'Removing malformed backup lock.'
-            Remove-SafeFile -Path $script:LockPath
-        }
+        if ($lockIsCurrent) { throw "Backup lock is held by process $pidValue ($($process.ProcessName))." }
+
+        Write-Warning 'Removing stale or unverifiable backup lock.'
+        Remove-SafeFile -Path $script:LockPath
     }
 
     if ($script:DryRunEnabled -or $WhatIfPreference) {
@@ -462,11 +517,11 @@ function Enter-BackupLock {
     }
 
     try {
-        $stream = [System.IO.File]::Open($script:LockPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-        $writer = New-Object System.IO.StreamWriter($stream)
-        $writer.Write($PID)
-        $writer.Dispose()
-        $stream.Dispose()
+        $script:LockStream = [System.IO.File]::Open($script:LockPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $script:LockWriter = New-Object System.IO.StreamWriter($script:LockStream)
+        $script:LockWriter.WriteLine(('PID={0}' -f $PID))
+        $script:LockWriter.WriteLine(('StartTimeUtc={0}' -f ((Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o'))))
+        $script:LockWriter.Flush()
     }
     catch [System.IO.IOException] {
         throw 'Another backup process acquired the backup lock.'
@@ -477,6 +532,8 @@ function Exit-BackupLock {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param()
 
+    if ($null -ne $script:LockWriter) { $script:LockWriter.Dispose(); $script:LockWriter = $null }
+    if ($null -ne $script:LockStream) { $script:LockStream.Dispose(); $script:LockStream = $null }
     if ($null -ne $script:LockPath) {
         Remove-SafeFile -Path $script:LockPath
     }
@@ -579,18 +636,24 @@ function Get-SafeSourceEntry {
     $pending.Push($Root)
     while ($pending.Count -gt 0) {
         $current = $pending.Pop()
-        foreach ($directory in $current.EnumerateDirectories('*', [System.IO.SearchOption]::TopDirectoryOnly)) {
-            if (($directory.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-            $relative = Get-RelativePath -Path $directory.FullName -Root $Root.FullName
-            if (Test-ExcludedRelativePath -RelativePath $relative -Kind Directory) { continue }
-            $directories.Add($directory)
-            $pending.Push($directory)
+        try {
+            foreach ($directory in $current.EnumerateDirectories('*', [System.IO.SearchOption]::TopDirectoryOnly)) {
+                if (($directory.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                $relative = Get-RelativePath -Path $directory.FullName -Root $Root.FullName
+                if (Test-ExcludedRelativePath -RelativePath $relative -Kind Directory) { continue }
+                $directories.Add($directory)
+                $pending.Push($directory)
+            }
         }
-        foreach ($file in $current.EnumerateFiles('*', [System.IO.SearchOption]::TopDirectoryOnly)) {
-            if (($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-            $relative = Get-RelativePath -Path $file.FullName -Root $Root.FullName
-            if (-not (Test-ExcludedRelativePath -RelativePath $relative -Kind File)) { $files.Add($file) }
+        catch [System.UnauthorizedAccessException] { Write-Warning "Cannot enumerate directory '$($current.FullName)'; skipping it." }
+        try {
+            foreach ($file in $current.EnumerateFiles('*', [System.IO.SearchOption]::TopDirectoryOnly)) {
+                if (($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                $relative = Get-RelativePath -Path $file.FullName -Root $Root.FullName
+                if (-not (Test-ExcludedRelativePath -RelativePath $relative -Kind File)) { $files.Add($file) }
+            }
         }
+        catch [System.UnauthorizedAccessException] { Write-Warning "Cannot enumerate files in '$($current.FullName)'; skipping them." }
     }
     [pscustomobject]@{ Files = $files.ToArray(); Directories = $directories.ToArray() }
 }
@@ -604,12 +667,18 @@ function Get-SafeFile {
     $pending.Push($Root)
     while ($pending.Count -gt 0) {
         $current = $pending.Pop()
-        foreach ($directory in $current.EnumerateDirectories('*', [System.IO.SearchOption]::TopDirectoryOnly)) {
-            if (($directory.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) { $pending.Push($directory) }
+        try {
+            foreach ($directory in $current.EnumerateDirectories('*', [System.IO.SearchOption]::TopDirectoryOnly)) {
+                if (($directory.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) { $pending.Push($directory) }
+            }
         }
-        foreach ($file in $current.EnumerateFiles('*', [System.IO.SearchOption]::TopDirectoryOnly)) {
-            if (($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) { $files.Add($file) }
+        catch [System.UnauthorizedAccessException] { Write-Warning "Cannot enumerate directory '$($current.FullName)'; skipping it." }
+        try {
+            foreach ($file in $current.EnumerateFiles('*', [System.IO.SearchOption]::TopDirectoryOnly)) {
+                if (($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) { $files.Add($file) }
+            }
         }
+        catch [System.UnauthorizedAccessException] { Write-Warning "Cannot enumerate files in '$($current.FullName)'; skipping them." }
     }
     return $files.ToArray()
 }
@@ -623,11 +692,14 @@ function Get-SafeDirectory {
     $pending.Push($Root)
     while ($pending.Count -gt 0) {
         $current = $pending.Pop()
-        foreach ($directory in $current.EnumerateDirectories('*', [System.IO.SearchOption]::TopDirectoryOnly)) {
-            if (($directory.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-            $directories.Add($directory)
-            $pending.Push($directory)
+        try {
+            foreach ($directory in $current.EnumerateDirectories('*', [System.IO.SearchOption]::TopDirectoryOnly)) {
+                if (($directory.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                $directories.Add($directory)
+                $pending.Push($directory)
+            }
         }
+        catch [System.UnauthorizedAccessException] { Write-Warning "Cannot enumerate directory '$($current.FullName)'; skipping it." }
     }
     return $directories.ToArray()
 }
@@ -647,12 +719,12 @@ function Invoke-HardLinkScaffolding {
     }
 
     Initialize-HardLinkApi
-    $sourceRoot = New-Object System.IO.DirectoryInfo($Source)
+    $sourceRoot = New-Object System.IO.DirectoryInfo((ConvertTo-ExtendedPath -Path $Source))
     $entries = Get-SafeSourceEntry -Root $sourceRoot
     foreach ($sourceFile in $entries.Files) {
         $relative = Get-RelativePath -Path $sourceFile.FullName -Root $sourceRoot.FullName
-        $latestFilePath = Join-Path $LatestPath $relative
-        $activeFilePath = Join-Path $ActivePath $relative
+        $latestFilePath = Join-Path (ConvertTo-ExtendedPath -Path $LatestPath) $relative
+        $activeFilePath = Join-Path (ConvertTo-ExtendedPath -Path $ActivePath) $relative
 
         if (Test-Path -LiteralPath $activeFilePath) {
             continue
@@ -667,8 +739,7 @@ function Invoke-HardLinkScaffolding {
             continue
         }
 
-        $latestFile = Get-Item -LiteralPath $latestFilePath -Force
-        if ($latestFile.Length -ne $sourceFile.Length -or $latestFile.LastWriteTimeUtc.Ticks -ne $sourceFile.LastWriteTimeUtc.Ticks) {
+        if (-not (Test-EquivalentSnapshotFile -SourceFile $sourceFile -LatestPath $latestFilePath)) {
             continue
         }
         if ((Get-HardLinkCount -Path $latestFilePath) -ge 1020) {
@@ -691,7 +762,7 @@ function Invoke-HardLinkScaffolding {
 
     foreach ($sourceDirectory in $entries.Directories) {
         $relativeDirectory = Get-RelativePath -Path $sourceDirectory.FullName -Root $sourceRoot.FullName
-        New-SafeDirectory -Path (Join-Path $ActivePath $relativeDirectory)
+        New-SafeDirectory -Path (Join-Path (ConvertTo-ExtendedPath -Path $ActivePath) $relativeDirectory)
     }
 }
 
@@ -702,8 +773,12 @@ function Invoke-ResumeScrub {
         [string]$ActivePath
     )
 
-    $sourceRoot = New-Object System.IO.DirectoryInfo($Source)
-    $activeRoot = New-Object System.IO.DirectoryInfo($ActivePath)
+    if (-not (Test-Path -LiteralPath $ActivePath -PathType Container)) {
+        return
+    }
+
+    $sourceRoot = New-Object System.IO.DirectoryInfo((ConvertTo-ExtendedPath -Path $Source))
+    $activeRoot = New-Object System.IO.DirectoryInfo((ConvertTo-ExtendedPath -Path $ActivePath))
     foreach ($activeFile in (Get-SafeFile -Root $activeRoot)) {
         $relative = Get-RelativePath -Path $activeFile.FullName -Root $activeRoot.FullName
         if (Test-ExcludedRelativePath -RelativePath $relative -Kind File) {
@@ -713,7 +788,7 @@ function Invoke-ResumeScrub {
         $sourceFilePath = Join-Path $sourceRoot.FullName $relative
         $remove = $true
         if (Test-Path -LiteralPath $sourceFilePath -PathType Leaf) {
-            $sourceFile = Get-Item -LiteralPath $sourceFilePath -Force
+            $sourceFile = Get-Item -LiteralPath (ConvertTo-ExtendedPath -Path $sourceFilePath) -Force
             $remove = ($activeFile.Length -ne $sourceFile.Length -or $activeFile.LastWriteTimeUtc.Ticks -ne $sourceFile.LastWriteTimeUtc.Ticks)
         }
         if ($remove) {
@@ -740,7 +815,11 @@ function ConvertTo-RobocopyArgument {
     if ($Value -match '^/') {
         return $Value
     }
-    return '"{0}"' -f ($Value -replace '"', '""')
+    $escaped = $Value -replace '"', '\"'
+    $trailing = 0
+    for ($index = $escaped.Length - 1; $index -ge 0 -and $escaped[$index] -eq '\'; $index--) { $trailing++ }
+    if ($trailing -gt 0) { $escaped = $escaped.Substring(0, $escaped.Length - $trailing) + (('\' * ($trailing * 2)) -join '') }
+    return '"{0}"' -f $escaped
 }
 
 function Invoke-RobocopySync {
@@ -878,7 +957,7 @@ function Start-Backup {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param()
 
-    $script:DestinationRoot = [System.IO.Path]::GetFullPath($Destination).TrimEnd('\')
+    $script:DestinationRoot = ConvertTo-NormalizedFullPath -Path $Destination
     $sourceInfo = New-Object System.IO.DirectoryInfo($Source)
     if (-not $sourceInfo.Exists) {
         throw "Source '$Source' does not exist."
@@ -888,7 +967,7 @@ function Start-Backup {
         $LogPath = Join-Path $script:DestinationRoot 'logs'
     }
 
-    $sourcePath = [System.IO.Path]::GetFullPath($sourceInfo.FullName).TrimEnd('\')
+    $sourcePath = ConvertTo-NormalizedFullPath -Path $sourceInfo.FullName
     if (Test-PathsOverlap -First $sourcePath -Second $script:DestinationRoot) {
         throw "Source '$sourcePath' and destination '$script:DestinationRoot' overlap. Choose separate directory trees."
     }
@@ -910,13 +989,18 @@ function Start-Backup {
             Invoke-ResumeScrub -ActivePath $activeDirectory.FullName
         }
         else {
-            $name = (Get-Date).ToString('yyyy-MM-dd-HHmmss') + '.inprogress'
+            $candidateTime = Get-Date
+            do {
+                $name = $candidateTime.ToString('yyyy-MM-dd-HHmmss') + '.inprogress'
+                $candidateTime = $candidateTime.AddSeconds(1)
+            } while (Test-Path -LiteralPath (Join-Path $script:DestinationRoot $name))
             $activeDirectory = New-Object System.IO.DirectoryInfo( (Join-Path $script:DestinationRoot $name) )
             New-SafeDirectory -Path $activeDirectory.FullName
         }
 
         $latestPath = Get-LatestSnapshotTarget
         Invoke-HardLinkScaffolding -ActivePath $activeDirectory.FullName -LatestPath $latestPath
+        Invoke-ResumeScrub -ActivePath $activeDirectory.FullName
 
         $retry = $true
         while ($retry) {
