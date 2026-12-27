@@ -419,6 +419,8 @@ present before invoking the script.
 
 ## License
 
-This project is a Windows/PowerShell implementation inspired by the workflow of
-[rsync-time-backup](https://github.com/laurent22/rsync-time-backup). Refer to
-the upstream project for its license and original implementation.
+robo-time-backup is licensed under the [GNU General Public License, version 3](LICENSE)
+(`GPL-3.0-only`).
+
+The backup workflow was inspired by Laurent Cozic’s MIT-licensed
+[rsync-time-backup](https://github.com/laurent22/rsync-time-backup#license).
