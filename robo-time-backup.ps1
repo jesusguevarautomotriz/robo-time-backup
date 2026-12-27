@@ -171,7 +171,7 @@ function Initialize-RunLog {
 
 function Get-RunLogSectionLine {
     [CmdletBinding()]
-    [OutputType([string[]])]
+    [OutputType([object[]])]
     param(
         [Parameter(Mandatory = $true)] [string]$Path,
         [Parameter(Mandatory = $true)] [long]$StartOffset
@@ -188,7 +188,7 @@ function Get-RunLogSectionLine {
 
 function Get-CurrentRunLogSection {
     [CmdletBinding()]
-    [OutputType([string[]])]
+    [OutputType([object[]])]
     param()
 
     if ($null -eq $script:CurrentAttemptStartOffset -or [string]::IsNullOrWhiteSpace($script:RunLogPath)) { return @() }
